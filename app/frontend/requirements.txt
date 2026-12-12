@@ -1,0 +1,3 @@
+-r ../requirements-comun.txt
+httpx==0.29.0
+opentelemetry-instrumentation-httpx==0.66b2

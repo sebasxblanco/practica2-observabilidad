@@ -1,0 +1,4 @@
+-r ../requirements-comun.txt
+sqlalchemy==2.1.5
+psycopg[binary]==3.3.6
+opentelemetry-instrumentation-psycopg==0.66b2

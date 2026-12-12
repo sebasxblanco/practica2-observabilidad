@@ -1,0 +1,17 @@
+[tool.ruff]
+line-length = 88
+target-version = "py313"
+
+[tool.ruff.lint]
+select = ["E", "F", "I"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["app", "observabilidad"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = [".", "../comun"]
+markers = [
+    "unit: tests de funciones sueltas (los pasa el pre-commit)",
+    "integration: tests de endpoints HTTP (los pasa el pre-push)",
+]

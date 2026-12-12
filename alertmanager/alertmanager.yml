@@ -1,0 +1,19 @@
+route:
+  receiver: webhook-local
+  # Un aviso por alerta y servicio, aunque haya varias series.
+  group_by: [alertname, service]
+  group_wait: 10s
+  group_interval: 1m
+  repeat_interval: 4h
+
+receivers:
+  - name: webhook-local
+    webhook_configs:
+      - url: http://alert-webhook:9000/alerts
+        send_resolved: true
+
+# Si un servicio está caído, no se avisa también de sus errores ni de su latencia.
+inhibit_rules:
+  - source_matchers: [alertname="AppDown"]
+    target_matchers: [alertname=~"HighErrorRate|HighLatency"]
+    equal: [service]

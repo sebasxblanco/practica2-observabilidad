@@ -1,0 +1,44 @@
+global:
+  scrape_interval: 10s
+  evaluation_interval: 10s
+
+rule_files:
+  - alert.rules.yml
+
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets: ["alertmanager:9093"]
+
+scrape_configs:
+  # "service" se usa en las alertas y en la variable del dashboard.
+  - job_name: smartcampus
+    static_configs:
+      - targets: ["frontend:8000"]
+        labels: {service: frontend}
+      - targets: ["backend:8000"]
+        labels: {service: backend}
+
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]
+
+  - job_name: node-exporter
+    static_configs:
+      - targets: ["node-exporter:9100"]
+
+  - job_name: cadvisor
+    static_configs:
+      - targets: ["cadvisor:8080"]
+    metric_relabel_configs:
+      # cAdvisor ve todos los contenedores del equipo: solo se guardan los de este
+      # proyecto (los demás no tienen la etiqueta observabilidad.stack).
+      - source_labels: [__name__, container_label_observabilidad_stack]
+        regex: container_[^;]*;
+        action: drop
+      - source_labels: [container_label_com_docker_compose_service]
+        regex: (.+)
+        target_label: service
+      # "id" y "name" cambian cada vez que se recrea un contenedor.
+      - regex: id|name|image|container_label_.*
+        action: labeldrop

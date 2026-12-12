@@ -1,0 +1,59 @@
+groups:
+  - name: smartcampus
+    rules:
+      - alert: AppDown
+        expr: up{job="smartcampus"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service }} no responde desde hace más de 1 minuto"
+          runbook: >-
+            1) docker compose ps y docker compose logs {{ $labels.service }}.
+            2) Dashboard Golden Signals, panel "Servicios activos".
+            3) Si es el backend, comprobar también que database esté healthy.
+
+      # El segundo término evita avisar por un único error cuando casi no hay tráfico.
+      - alert: HighErrorRate
+        expr: |
+          sum by (service) (rate(http_requests_total{job="smartcampus", status=~"5.."}[5m]))
+            / sum by (service) (rate(http_requests_total{job="smartcampus"}[5m])) > 0.05
+          and sum by (service) (rate(http_requests_total{job="smartcampus"}[5m])) > 0.05
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "{{ $labels.service }}: {{ $value | humanizePercentage }} de respuestas 5xx (máximo 5 %)"
+          runbook: >-
+            1) Golden Signals, panel "Errores: % de respuestas 5xx", para ver qué servicio falla.
+            2) Panel "Últimos logs de error": abrir un log y pulsar "Ver traza en Jaeger".
+            3) El span en ERROR más profundo señala el servicio culpable.
+
+      - alert: HighLatency
+        expr: |
+          histogram_quantile(0.95,
+            sum by (service, le) (rate(http_request_duration_seconds_bucket{job="smartcampus"}[5m]))
+          ) > 0.5
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }}: p95 de {{ $value | humanizeDuration }} (máximo 500 ms)"
+          runbook: >-
+            1) Golden Signals, panel "Latencia: p50, p95 y p99", para ver desde cuándo.
+            2) En Jaeger, buscar trazas del servicio con duración mínima de 500 ms.
+            3) El span más largo indica si el tiempo se va en el frontend, el backend o la base de datos.
+
+      - alert: HighMemoryUsage
+        expr: |
+          max by (service) (container_memory_working_set_bytes{service=~"frontend|backend|database"})
+            / max by (service) (container_spec_memory_limit_bytes{service=~"frontend|backend|database"} > 0) > 0.85
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.service }} usa el {{ $value | humanizePercentage }} de su límite de memoria"
+          runbook: >-
+            1) Golden Signals, panel "Saturación: memoria sobre el límite". Si solo sube, puede ser una fuga.
+            2) Comparar con el panel "Tráfico" para descartar un pico de uso.
+            3) Si va a llegar al 100 %, reiniciar el servicio y revisar mem_limit.

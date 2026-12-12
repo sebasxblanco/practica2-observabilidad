@@ -1,0 +1,315 @@
+# Arranque: docker compose up -d --build (sin pasos previos).
+#
+# - Cada variable tiene un valor por defecto de ejemplo, igual que en .env.example,
+#   así que el entorno arranca sin .env. Un .env, si existe, los sustituye.
+# - Los puertos se publican solo en 127.0.0.1: nada queda expuesto a la red.
+# - ":z" o ":Z" en los montajes reetiqueta el fichero para SELinux (Fedora, RHEL).
+#   Sin SELinux no cambia nada.
+name: practica2-observabilidad
+
+x-etiquetas: &etiquetas
+  # Prometheus descarta las métricas de cAdvisor de contenedores sin esta etiqueta.
+  observabilidad.stack: smartcampus
+
+x-logs-app: &logs-app
+  # Docker envía stdout a Fluent Bit. Es el demonio quien conecta, por eso va a
+  # 127.0.0.1. En modo asíncrono la app arranca aunque Fluent Bit no esté listo.
+  driver: fluentd
+  options:
+    fluentd-address: 127.0.0.1:24224
+    fluentd-async: "true"
+    fluentd-sub-second-precision: "true"
+    tag: app
+
+x-logs-infra: &logs-infra
+  driver: json-file
+  options:
+    max-size: 10m
+    max-file: "2"
+
+x-otel: &otel
+  APP_ENV: ${APP_ENV:-development}
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+  OTEL_TRACES_EXPORTER: otlp
+  # Las métricas van por Prometheus y los logs por Fluent Bit.
+  OTEL_METRICS_EXPORTER: none
+  OTEL_LOGS_EXPORTER: none
+  OTEL_TRACES_SAMPLER: parentbased_traceidratio
+  OTEL_TRACES_SAMPLER_ARG: ${TRACES_SAMPLE_RATIO:-1.0}
+  OTEL_RESOURCE_ATTRIBUTES: deployment.environment.name=${APP_ENV:-development}
+  # Los healthchecks y los scrapes no generan trazas.
+  OTEL_PYTHON_FASTAPI_EXCLUDED_URLS: /health,/metrics
+
+x-healthcheck-python: &healthcheck-python
+  interval: 10s
+  timeout: 3s
+  retries: 5
+  start_period: 15s
+
+services:
+  # --- Aplicación ---------------------------------------------------------------
+  frontend:
+    build:
+      context: ./app
+      dockerfile: frontend/Dockerfile
+    labels: *etiquetas
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: frontend
+      BACKEND_URL: http://backend:8000
+    ports:
+      - "127.0.0.1:8080:8000"
+    networks: [frontend-net, observabilidad-net]
+    depends_on:
+      backend:
+        condition: service_healthy
+      fluent-bit:
+        condition: service_started
+    healthcheck:
+      <<: *healthcheck-python
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+    logging: *logs-app
+    mem_limit: 256m
+    restart: unless-stopped
+
+  backend:
+    build:
+      context: ./app
+      dockerfile: backend/Dockerfile
+    labels: *etiquetas
+    environment:
+      <<: *otel
+      OTEL_SERVICE_NAME: backend
+      DB_HOST: database
+      DB_PORT: 5432
+      DB_NAME: "${DB_NAME:-smartcampus}"
+      DB_USER: "${DB_USER:-smartcampus}"
+      DB_PASSWORD: "${DB_PASSWORD:-ejemplo-local-bd}"
+      ERROR_RATE: ${ERROR_RATE:-0}
+      LATENCY_MS: ${LATENCY_MS:-0}
+      # Si se deja vacío en el .env, el endpoint de fallos queda desactivado.
+      FAULT_TOKEN: ${FAULT_TOKEN-ejemplo-local-fallos}
+    ports:
+      - "127.0.0.1:8082:8000"
+    networks: [frontend-net, backend-net, observabilidad-net]
+    depends_on:
+      database:
+        condition: service_healthy
+      fluent-bit:
+        condition: service_started
+    healthcheck:
+      <<: *healthcheck-python
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
+    logging: *logs-app
+    mem_limit: 256m
+    restart: unless-stopped
+
+  database:
+    image: postgres:18.6-trixie
+    labels: *etiquetas
+    environment:
+      POSTGRES_DB: "${DB_NAME:-smartcampus}"
+      POSTGRES_USER: "${DB_USER:-smartcampus}"
+      POSTGRES_PASSWORD: "${DB_PASSWORD:-ejemplo-local-bd}"
+    volumes:
+      # Desde PostgreSQL 18 los datos se montan en /var/lib/postgresql.
+      - db-data:/var/lib/postgresql
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro,Z
+    networks: [backend-net]
+    healthcheck:
+      # -h: durante la carga inicial PostgreSQL solo escucha en el socket local.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    logging: *logs-infra
+    mem_limit: 256m
+    restart: unless-stopped
+
+  # --- Métricas y alertas -------------------------------------------------------
+  prometheus:
+    image: prom/prometheus:v3.16.0
+    labels: *etiquetas
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=15d
+      - --storage.tsdb.retention.size=2GB
+    volumes:
+      - ./prometheus:/etc/prometheus:ro,Z
+      - prometheus-data:/prometheus
+    ports:
+      - "127.0.0.1:9090:9090"
+    networks: [observabilidad-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9090/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *logs-infra
+    mem_limit: 512m
+    restart: unless-stopped
+
+  alertmanager:
+    image: prom/alertmanager:v0.35.1
+    labels: *etiquetas
+    volumes:
+      - ./alertmanager:/etc/alertmanager:ro,Z
+    ports:
+      - "127.0.0.1:9093:9093"
+    networks: [observabilidad-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:9093/-/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    logging: *logs-infra
+    mem_limit: 128m
+    restart: unless-stopped
+
+  # Receptor real de las alertas. GET http://localhost:9000/alerts las lista.
+  alert-webhook:
+    build: ./app/alert-webhook
+    labels: *etiquetas
+    ports:
+      - "127.0.0.1:9000:9000"
+    networks: [observabilidad-net]
+    depends_on:
+      fluent-bit:
+        condition: service_started
+    healthcheck:
+      <<: *healthcheck-python
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health')"]
+    logging: *logs-app
+    mem_limit: 64m
+    restart: unless-stopped
+
+  node-exporter:
+    image: prom/node-exporter:v1.13.1
+    labels: *etiquetas
+    command:
+      - --path.procfs=/host/proc
+      - --path.sysfs=/host/sys
+      # Necesita leer /proc/1/mountinfo, que SELinux no permite. No se usa.
+      - --no-collector.filesystem
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+    networks: [observabilidad-net]
+    logging: *logs-infra
+    mem_limit: 64m
+    restart: unless-stopped
+
+  cadvisor:
+    image: ghcr.io/google/cadvisor:v0.61.1
+    labels: *etiquetas
+    command:
+      - --docker_only=true
+      - --housekeeping_interval=10s
+      - --store_container_labels=false
+      - --whitelisted_container_labels=observabilidad.stack,com.docker.compose.service
+    # Con SELinux, un contenedor confinado no puede leer la API de Docker. Se relaja
+    # solo para este contenedor, en vez de usar --privileged (ver "Decisiones").
+    security_opt:
+      - label=disable
+    volumes:
+      - /:/rootfs:ro
+      - /var/run:/var/run:ro
+      - /sys:/sys:ro
+      - /var/lib/docker/:/var/lib/docker:ro
+    networks: [observabilidad-net]
+    logging: *logs-infra
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # --- Logs -----------------------------------------------------------------------
+  fluent-bit:
+    image: fluent/fluent-bit:5.2.1
+    labels: *etiquetas
+    command: ["-c", "/fluent-bit/etc/smartcampus/fluent-bit.conf"]
+    environment:
+      APP_ENV: ${APP_ENV:-development}
+    volumes:
+      - ./fluent-bit:/fluent-bit/etc/smartcampus:ro,Z
+    ports:
+      - "127.0.0.1:24224:24224"
+    networks: [observabilidad-net]
+    depends_on:
+      loki:
+        condition: service_started
+    logging: *logs-infra
+    mem_limit: 128m
+    restart: unless-stopped
+
+  loki:
+    image: grafana/loki:3.7.11
+    labels: *etiquetas
+    command: ["-config.file=/etc/loki/smartcampus/loki.yml"]
+    volumes:
+      - ./loki:/etc/loki/smartcampus:ro,Z
+      - loki-data:/loki
+    ports:
+      - "127.0.0.1:3100:3100"
+    networks: [observabilidad-net]
+    logging: *logs-infra
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # --- Trazas ---------------------------------------------------------------------
+  jaeger:
+    # Última versión con /api/services: la 2.21.0 lo eliminó (ver "Decisiones").
+    image: jaegertracing/jaeger:2.20.0
+    labels: *etiquetas
+    ports:
+      - "127.0.0.1:16686:16686"
+      - "127.0.0.1:4317:4317"
+      - "127.0.0.1:4318:4318"
+    networks: [observabilidad-net]
+    logging: *logs-infra
+    mem_limit: 512m
+    restart: unless-stopped
+
+  # --- Visualización ----------------------------------------------------------------
+  grafana:
+    image: grafana/grafana:13.3.2
+    labels: *etiquetas
+    environment:
+      GF_SECURITY_ADMIN_USER: ${GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: "${GRAFANA_ADMIN_PASSWORD:-ejemplo-local-grafana}"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_USERS_DEFAULT_LANGUAGE: es-ES
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /etc/grafana/dashboards/golden-signals.json
+      # Los plugins que se usan ya vienen en la imagen: no se descarga ni actualiza nada.
+      GF_PLUGINS_PREINSTALL_DISABLED: "true"
+      GF_PLUGINS_PREINSTALL_AUTO_UPDATE: "false"
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+      GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
+      GF_ANALYTICS_CHECK_FOR_PLUGIN_UPDATES: "false"
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro,Z
+      - ./grafana/dashboards:/etc/grafana/dashboards:ro,Z
+      - grafana-data:/var/lib/grafana
+    ports:
+      - "127.0.0.1:3000:3000"
+    networks: [observabilidad-net]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:3000/api/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 12
+    logging: *logs-infra
+    mem_limit: 768m
+    restart: unless-stopped
+
+# El frontend no puede llegar a la base de datos, solo al backend.
+networks:
+  frontend-net:
+  backend-net:
+  observabilidad-net:
+
+volumes:
+  db-data:
+  prometheus-data:
+  loki-data:
+  grafana-data:
